@@ -1,0 +1,558 @@
+ #!/usr/bin/env python3
+"""
+YouTube Trending Videos Dashboard
+
+An interactive Streamlit dashboard for analyzing YouTube trending videos data.
+"""
+import streamlit as st
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from datetime import datetime, timedelta
+import psycopg2
+from psycopg2 import sql
+import os
+from pathlib import Path
+import json
+from typing import Dict, Any, Optional, List, Tuple
+
+# Page configuration
+st.set_page_config(
+    page_title="YouTube Trending Dashboard",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Custom CSS for better styling
+st.markdown("""
+    <style>
+    .main .block-container {
+        padding-top: 2rem;
+        padding-bottom: 2rem;
+    }
+    .stPlotlyChart {
+        border-radius: 10px;
+        box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+    }
+    .metric-card {
+        background-color: #f8f9fa;
+        border-radius: 10px;
+        padding: 15px;
+        margin-bottom: 15px;
+        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+# Database connection function
+def get_db_connection():
+    """Establish connection to the PostgreSQL database."""
+    try:
+        # Load database configuration
+        config_dir = Path(__file__).parent.parent / "config"
+        config_path = config_dir / "config.json"
+        
+        if not config_path.exists():
+            example_path = config_dir / "config.example.json"
+            st.warning(f"⚠️ config.json not found, using example config at {example_path}")
+            config_path = example_path
+            
+        with open(config_path) as f:
+            config = json.load(f)
+        
+        db_config = config.get('database', {})
+        
+        conn = psycopg2.connect(
+            host=db_config.get('host', 'localhost'),
+            port=db_config.get('port', 5432),
+            database=db_config.get('dbname', 'youtube_trending'),
+            user=db_config.get('user', 'youtube_etl'),
+            password=db_config.get('password', '')
+        )
+        return conn
+    except Exception as e:
+        st.error(f"❌ Error connecting to database: {e}")
+        return None
+
+# Data loading functions
+@st.cache_data(ttl=3600)  # Cache data for 1 hour
+def load_data() -> pd.DataFrame:
+    """Load trending videos data from the database."""
+    conn = get_db_connection()
+    if not conn:
+        return pd.DataFrame()
+    
+    try:
+        cursor = conn.cursor()
+        
+        # First, find the correct table name
+        cursor.execute("""
+            SELECT table_name 
+            FROM information_schema.tables 
+            WHERE table_schema = 'public' 
+            AND (table_name = 'youtube_trending' OR table_name = 'youtube_videos')
+            LIMIT 1;
+        """)
+        
+        result = cursor.fetchone()
+        if not result:
+            st.error("❌ No YouTube data tables found in the database.")
+            return pd.DataFrame()
+            
+        table_name = result[0]
+        
+        # Get all column names from the table
+        cursor.execute(f"""
+            SELECT column_name 
+            FROM information_schema.columns 
+            WHERE table_name = '{table_name}';
+        """)
+        
+        columns = [row[0] for row in cursor.fetchall()]
+        
+        # Map possible column names to standard names
+        column_mapping = {
+            'video_id': 'video_id',
+            'title': 'title',
+            'channel_title': 'channel_title',
+            'category_id': 'category_id',
+            'view_count': 'view_count',
+            'like_count': 'like_count',
+            'comment_count': 'comment_count',
+            'published_at': 'publish_time',
+            'region': 'region',
+            'trending_date': 'trending_date'
+        }
+        
+        # Find the actual column names in the database
+        actual_columns = {}
+        for std_name, possible_name in column_mapping.items():
+            for col in columns:
+                if col.lower() == possible_name.lower():
+                    actual_columns[std_name] = col
+                    break
+        
+        # Build the SELECT part of the query
+        select_parts = []
+        
+        # Add required columns
+        for std_name, db_name in actual_columns.items():
+            if std_name in ['video_id', 'title', 'channel_title', 'category_id', 'view_count', 'region']:
+                select_parts.append(f'"{db_name}" as "{std_name}"')
+        
+        # Add optional columns with NULL fallback
+        for std_name, db_name in actual_columns.items():
+            if std_name in ['like_count', 'comment_count', 'published_at', 'trending_date']:
+                select_parts.append(f'"{db_name}" as "{std_name}"' if db_name in columns else f'NULL as "{std_name}"')
+        
+        # Add calculated columns
+        if 'view_count' in actual_columns and 'like_count' in actual_columns:
+            select_parts.append('(CASE WHEN "view_count" > 0 THEN ("like_count"::float / "view_count") * 100 ELSE 0 END) as like_ratio')
+        else:
+            select_parts.append('0 as like_ratio')
+            
+        if 'view_count' in actual_columns and 'comment_count' in actual_columns:
+            select_parts.append('(CASE WHEN "view_count" > 0 THEN ("comment_count"::float / "view_count") * 100 ELSE 0 END) as comment_ratio')
+        else:
+            select_parts.append('0 as comment_ratio')
+        
+        # Build the WHERE clause
+        date_column = actual_columns.get('published_at', actual_columns.get('trending_date', None))
+        where_clause = f'WHERE "{date_column}" >= NOW() - INTERVAL \'30 days\'' if date_column else ''
+        
+        # Build the final query
+        query = f"""
+        SELECT {', '.join(select_parts)}
+        FROM "{table_name}"
+        {where_clause}
+        """.strip()
+        
+        # Execute the query
+        df = pd.read_sql_query(query, conn)
+        
+        # Ensure required columns exist
+        required_columns = ['video_id', 'title', 'channel_title', 'view_count']
+        for col in required_columns:
+            if col not in df.columns:
+                st.error(f"❌ Required column '{col}' not found in the database")
+                return pd.DataFrame()
+        
+        # Ensure numeric columns are correctly typed
+        numeric_cols = ['view_count', 'like_count', 'comment_count', 'like_ratio', 'comment_ratio']
+        for col in numeric_cols:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+        
+        # Ensure date columns are properly typed
+        date_columns = ['publish_time', 'trending_date']
+        for col in date_columns:
+            if col in df.columns:
+                df[col] = pd.to_datetime(df[col], errors='coerce')
+        
+        return df
+        
+    except Exception as e:
+        st.error(f"❌ Error loading data: {e}")
+        return pd.DataFrame()
+    finally:
+        if conn:
+            conn.close()
+
+# Load data
+df = load_data()
+
+# Sidebar filters
+def create_sidebar_filters(df: pd.DataFrame) -> Dict[str, Any]:
+    """Create sidebar filters and return filter values."""
+    st.sidebar.title("🔍 Filters")
+    
+    # Date range filter
+    min_date = df['publish_time'].min().to_pydatetime() if not df.empty and 'publish_time' in df.columns else datetime.now() - timedelta(days=30)
+    max_date = df['publish_time'].max().to_pydatetime() if not df.empty and 'publish_time' in df.columns else datetime.now()
+    
+    # Ensure min_date is not None and is a datetime object
+    if pd.isna(min_date):
+        min_date = datetime.now() - timedelta(days=30)
+    if pd.isna(max_date):
+        max_date = datetime.now()
+    
+    # Ensure min_date is not after max_date
+    if min_date > max_date:
+        min_date = max_date - timedelta(days=30)
+    
+    date_range = st.sidebar.date_input(
+        "Date Range",
+        value=(min_date, max_date),
+        min_value=min_date,
+        max_value=max_date,
+        key="date_range"
+    )
+    
+    # Region filter - check for different possible region column names
+    region_col = None
+    for col in ['region', 'region_code', 'country']:
+        if col in df.columns:
+            region_col = col
+            break
+    
+    if region_col:
+        regions = sorted(df[region_col].dropna().unique())
+        selected_regions = st.sidebar.multiselect(
+            "Regions",
+            options=regions,
+            default=regions[:3] if len(regions) > 0 else [],
+            key="regions"
+        )
+    else:
+        regions = []
+        selected_regions = []
+    
+    # Category filter
+    categories = []
+    if 'category_id' in df.columns:
+        categories = sorted(df['category_id'].dropna().unique())
+    
+    selected_categories = st.sidebar.multiselect(
+        "Categories",
+        options=categories,
+        default=categories[:3] if len(categories) > 0 else [],
+        key="categories"
+    )
+    
+    # Minimum views filter
+    min_views = 0
+    if 'view_count' in df.columns:
+        max_views = int(df['view_count'].max()) if not df.empty and not df['view_count'].isna().all() else 1000000
+        min_views = st.sidebar.number_input(
+            "Minimum Views",
+            min_value=0,
+            max_value=max_views,
+            value=0,
+            step=1000,
+            key="min_views"
+        )
+    
+    return {
+        'date_range': date_range if isinstance(date_range, tuple) and len(date_range) == 2 else (min_date, max_date),
+        'regions': selected_regions,
+        'categories': selected_categories,
+        'min_views': min_views,
+        'region_col': region_col  # Pass the actual column name for filtering
+    }
+
+# Apply filters
+def apply_filters(df: pd.DataFrame, filters: Dict[str, Any]) -> pd.DataFrame:
+    """Filter the dataframe based on the selected filters."""
+    if df.empty:
+        return df
+    
+    # Make a copy to avoid SettingWithCopyWarning
+    filtered_df = df.copy()
+    
+    # Apply date filter
+    if 'date_range' in filters and len(filters['date_range']) == 2 and 'publish_time' in filtered_df.columns:
+        start_date, end_date = filters['date_range']
+        if start_date and end_date:
+            filtered_df = filtered_df[
+                (filtered_df['publish_time'].dt.date >= start_date) & 
+                (filtered_df['publish_time'].dt.date <= end_date)
+            ]
+    
+    # Apply region filter
+    if 'regions' in filters and filters['regions'] and 'region_col' in filters and filters['region_col']:
+        region_col = filters['region_col']
+        if region_col in filtered_df.columns:
+            filtered_df = filtered_df[filtered_df[region_col].isin(filters['regions'])]
+    
+    # Apply category filter
+    if 'categories' in filters and filters['categories'] and 'category_id' in filtered_df.columns:
+        filtered_df = filtered_df[filtered_df['category_id'].isin(filters['categories'])]
+    
+    # Apply minimum views filter
+    if 'min_views' in filters and 'view_count' in filtered_df.columns:
+        filtered_df = filtered_df[filtered_df['view_count'] >= filters['min_views']]
+    
+    return filtered_df
+
+# Visualization functions
+def plot_trending_over_time(df: pd.DataFrame):
+    """Plot trending videos over time."""
+    if df.empty:
+        st.warning("No data available for the selected filters.")
+        return
+    
+    # Resample by day and count unique videos
+    df['date'] = pd.to_datetime(df['trending_date']).dt.date
+    daily_counts = df.groupby(['date', 'region_code'])['video_id'].nunique().reset_index()
+    
+    fig = px.line(
+        daily_counts, 
+        x='date', 
+        y='video_id',
+        color='region_code',
+        title='Trending Videos Over Time',
+        labels={'date': 'Date', 'video_id': 'Number of Trending Videos', 'region_code': 'Region'},
+        line_shape='spline',
+        template='plotly_white'
+    )
+    
+    fig.update_layout(
+        hovermode='x unified',
+        xaxis_title='Date',
+        yaxis_title='Number of Trending Videos',
+        legend_title='Region',
+        height=500
+    )
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+def plot_top_categories(df: pd.DataFrame):
+    """Plot top categories by video count."""
+    if df.empty:
+        return
+    
+    # Count videos by category
+    category_counts = df['category_id'].value_counts().reset_index()
+    category_counts.columns = ['category_id', 'count']
+    
+    # Get top 10 categories
+    top_categories = category_counts.head(10)
+    
+    fig = px.bar(
+        top_categories,
+        x='count',
+        y='category_id',
+        orientation='h',
+        title='Top Categories by Number of Trending Videos',
+        labels={'category_id': 'Category', 'count': 'Number of Videos'},
+        color='count',
+        color_continuous_scale='Blues'
+    )
+    
+    fig.update_layout(
+        yaxis={'categoryorder': 'total ascending'},
+        xaxis_title='Number of Videos',
+        yaxis_title='Category',
+        height=500,
+        coloraxis_showscale=False
+    )
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+def plot_engagement_metrics(df: pd.DataFrame):
+    """Plot engagement metrics (views vs likes/comments)."""
+    if df.empty:
+        return
+    
+    # Sample data if too large for better performance
+    plot_df = df.sample(min(1000, len(df)))
+    
+    fig = px.scatter(
+        plot_df,
+        x='view_count',
+        y='like_count',
+        size='comment_count',
+        color='region_code',
+        hover_data=['title', 'channel_title'],
+        title='Engagement Metrics: Views vs. Likes (Size = Comments)',
+        labels={
+            'view_count': 'Views',
+            'like_count': 'Likes',
+            'comment_count': 'Comments',
+            'region_code': 'Region'
+        },
+        log_x=True,
+        log_y=True
+    )
+    
+    fig.update_layout(
+        xaxis_title='Views (log scale)',
+        yaxis_title='Likes (log scale)',
+        height=600
+    )
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+def plot_channel_performance(df: pd.DataFrame):
+    """Plot top performing channels by views and engagement."""
+    if df.empty:
+        return
+    
+    # Aggregate by channel
+    channel_stats = df.groupby('channel_title').agg({
+        'view_count': 'sum',
+        'like_count': 'sum',
+        'comment_count': 'sum',
+        'video_id': 'count'
+    }).reset_index()
+    
+    channel_stats['avg_engagement'] = (channel_stats['like_count'] + channel_stats['comment_count']) / channel_stats['view_count']
+    
+    # Get top 10 channels by views
+    top_channels = channel_stats.nlargest(10, 'view_count')
+    
+    fig = go.Figure()
+    
+    # Add bar for views
+    fig.add_trace(go.Bar(
+        x=top_channels['channel_title'],
+        y=top_channels['view_count'],
+        name='Total Views',
+        marker_color='#1f77b4'
+    ))
+    
+    # Add line for engagement
+    fig.add_trace(go.Scatter(
+        x=top_channels['channel_title'],
+        y=top_channels['avg_engagement'] * 100,  # Convert to percentage
+        name='Engagement Rate (%)',
+        yaxis='y2',
+        line=dict(color='#ff7f0e', width=2),
+        mode='lines+markers'
+    ))
+    
+    fig.update_layout(
+        title='Top Performing Channels by Views and Engagement',
+        xaxis_title='Channel',
+        yaxis_title='Total Views',
+        yaxis2=dict(
+            title='Engagement Rate (%)',
+            overlaying='y',
+            side='right',
+            range=[0, 20]  # Adjust based on your data
+        ),
+        legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1),
+        height=500,
+        hovermode='x unified'
+    )
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+def plot_regional_heatmap(df: pd.DataFrame):
+    """Plot heatmap of trending videos by region and category."""
+    if df.empty:
+        return
+    
+    # Count videos by region and category
+    heatmap_data = df.groupby(['region_code', 'category_id']).size().unstack(fill_value=0)
+    
+    fig = px.imshow(
+        heatmap_data,
+        labels=dict(x="Category", y="Region", color="Number of Videos"),
+        x=heatmap_data.columns,
+        y=heatmap_data.index,
+        aspect="auto",
+        title="Trending Videos by Region and Category",
+        color_continuous_scale='Viridis'
+    )
+    
+    fig.update_xaxes(side="bottom")
+    fig.update_layout(
+        height=600,
+        xaxis_title="Category",
+        yaxis_title="Region"
+    )
+    
+    st.plotly_chart(fig, use_container_width=True)
+
+# Main app
+def main():
+    st.title("📊 YouTube Trending Videos Dashboard")
+    
+    # Add a brief description
+    st.markdown("""
+    Explore trending YouTube videos data with interactive visualizations. 
+    Use the filters in the sidebar to customize your view.
+    """)
+    
+    # Create sidebar filters
+    filters = create_sidebar_filters(df)
+    
+    # Apply filters to data
+    filtered_df = apply_filters(df, filters)
+    
+    # Display key metrics
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("Total Videos", len(filtered_df))
+    with col2:
+        st.metric("Unique Channels", filtered_df['channel_title'].nunique())
+    with col3:
+        st.metric("Total Views", f"{filtered_df['view_count'].sum():,}")
+    with col4:
+        st.metric("Avg. Engagement", f"{filtered_df['like_ratio'].mean():.2f}%")
+    
+    # Display visualizations
+    st.markdown("---")
+    
+    # Row 1: Time series and categories
+    col1, col2 = st.columns([2, 1])
+    
+    with col1:
+        plot_trending_over_time(filtered_df)
+    
+    with col2:
+        plot_top_categories(filtered_df)
+    
+    # Row 2: Engagement metrics
+    st.markdown("### Engagement Analysis")
+    plot_engagement_metrics(filtered_df)
+    
+    # Row 3: Channel performance and regional heatmap
+    st.markdown("### Channel & Regional Analysis")
+    
+    col1, col2 = st.columns([1, 1])
+    
+    with col1:
+        plot_channel_performance(filtered_df)
+    
+    with col2:
+        plot_regional_heatmap(filtered_df)
+    
+    # Add some space at the bottom
+    st.markdown("---")
+    st.caption("Dashboard created with Streamlit and Plotly | Data from YouTube Trending API")
+
+if __name__ == "__main__":
+    main()

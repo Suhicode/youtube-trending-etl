@@ -1,0 +1,66 @@
+{
+  "youtube": {
+    "api_key": "YOUR_YOUTUBE_API_KEY",
+    "base_url": "https://www.googleapis.com/youtube/v3/",
+    "api_version": "v3",
+    "timeout_seconds": 30,
+    "max_retries": 3,
+    "retry_delay_seconds": 5,
+    "quota_units_per_day": 10000,
+    "quota_reset_time": "00:00:00"
+  },
+  "database": {
+    "host": "localhost",
+    "port": 5432,
+    "name": "youtube_trending",
+    "user": "postgres",
+    "password": "your_secure_password",
+    "pool": {
+      "min_connections": 1,
+      "max_connections": 10,
+      "idle_timeout_seconds": 300,
+      "max_lifetime_seconds": 1800
+    },
+    "ssl_mode": "prefer",
+    "connect_timeout_seconds": 5
+  },
+  "etl": {
+    "region_codes": ["IN", "US", "GB", "JP", "BR", "DE"],
+    "default_region_code": "IN",
+    "max_results_per_request": 50,
+    "max_results_total": 200,
+    "update_frequency_minutes": 60,
+    "history_days_to_keep": 30,
+    "batch_size": 1000,
+    "enable_incremental_updates": true,
+    "enable_data_validation": true,
+    "archive_raw_data": true,
+    "archive_path": "./data/archive"
+  },
+  "logging": {
+    "level": "INFO",
+    "file_path": "logs/etl.log",
+    "max_size_mb": 10,
+    "backup_count": 5,
+    "format": "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  },
+  "monitoring": {
+    "enable_prometheus": false,
+    "prometheus_port": 9090,
+    "metrics_prefix": "youtube_etl_"
+  },
+  "alerting": {
+    "enable_slack_alerts": false,
+    "slack_webhook_url": "YOUR_SLACK_WEBHOOK_URL",
+    "alert_on_errors": true,
+    "alert_on_warnings": false,
+    "alert_threshold_errors_per_hour": 5
+  },
+  "scheduler": {
+    "type": "airflow",
+    "timezone": "Asia/Kolkata",
+    "retry_failed_jobs": true,
+    "max_retry_attempts": 3,
+    "retry_delay_minutes": 5
+  }
+}

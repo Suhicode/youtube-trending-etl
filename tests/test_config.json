@@ -1,0 +1,27 @@
+{
+  "youtube": {
+    "api_key": "test_api_key",
+    "base_url": "https://www.googleapis.com/youtube/v3/",
+    "timeout_seconds": 10,
+    "max_retries": 2,
+    "retry_delay_seconds": 1
+  },
+  "database": {
+    "host": "localhost",
+    "port": 5432,
+    "name": "test_youtube_trending",
+    "user": "test_user",
+    "password": "test_password"
+  },
+  "etl": {
+    "region_codes": ["US"],
+    "default_region_code": "US",
+    "max_results_per_request": 10
+  },
+  "logging": {
+    "level": "DEBUG",
+    "file": "test_etl.log",
+    "max_size_mb": 5,
+    "backup_count": 3
+  }
+}
